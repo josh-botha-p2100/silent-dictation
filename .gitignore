@@ -31,3 +31,20 @@ build/
 *.egg-info/
 benchmarks/**
 *.mp4
+# Silent Dictation (local)
+config.json
+history.jsonl
+.shots/
+.python/
+.downloads/
+training/clips/
+training/labels.jsonl
+configs/josh.ini
+.run/
+dictate.log
+training/result.json
+models/
+*.log
+models/
+training/prompts.txt
+training/prompts2.txt
