@@ -100,7 +100,7 @@ class ChordHotkey:
             was_down = g in self.down if g else False
             if g:
                 self.down.add(g)
-            if key == K.esc and self.state != "idle":
+            if key == K.esc:
                 self.state = "idle"
                 self.gen += 1
                 fire = lambda: self.on_cancel("esc")  # noqa: E731

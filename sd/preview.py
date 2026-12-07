@@ -15,6 +15,7 @@ GOOD, WARN = "#4ade80", "#f5b14c"
 
 class Preview:
     def __init__(self, root, overlay, camera, turn_warn=0.25):
+        self.overlay = overlay
         self.camera = camera
         self.turn_warn = turn_warn
         self.mesh = camera.mesh
@@ -50,7 +51,15 @@ class Preview:
         self.active = False
         self._job = None
 
+    def place(self):
+        """Just above the capsule, on whichever screen it is on now."""
+        if not hasattr(self.overlay, "anchor"):
+            return
+        cx, top = self.overlay.anchor()
+        self.win.geometry(f"{self.w}x{self.h}+{cx - self.w // 2}+{top - int(12 * self.s) - self.h}")
+
     def start(self):
+        self.place()
         self.active = True
         self.status.config(text="Starting camera", fg=MUTED)
         self.view.config(image="")

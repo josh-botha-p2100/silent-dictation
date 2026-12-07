@@ -6,7 +6,7 @@
 Speak and it types, like Wispr Flow. In a loud room it reads your lips as well.<br>
 When you can't make a sound, just mouth the words.
 
-<img src="docs/capsule.gif" alt="The dictation capsule: a waveform while you talk, a Thinking aurora, then Pasted" width="560">
+<img src="docs/capsule.gif" alt="The dictation capsule: live input bars while you mouth, Thinking, then the text it pasted" width="560">
 
 </div>
 
@@ -37,11 +37,21 @@ from the noise around you, and it still works when you only mouth them.
 - **Learns your lips.** A short recording session (with some takes at the angle you really sit at)
   and a fine-tune on the CPU. On held-out sentences it took the lip model from 54% of words wrong
   to 33%, and from 55% to 30% with the head turned.
-- **Stays out of the way.** A small capsule at the bottom of the screen, a live camera view while
-  you dictate, and nothing on screen the rest of the time.
+- **Learns from real use.** After a lip-read take, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> opens
+  a small box with what it typed. Change it to what you said and press <kbd>Enter</kbd>: the
+  take's mouth crops and your text are kept locally (`training/fixes.jsonl`) for the next
+  fine-tune, which then reports real dictation apart from the scripted sentences and won't switch
+  to a model that is worse on it. Set `"fix_hotkey"` in `config.json` to change the keys, or `[]`
+  to turn it off.
+- **Stays out of the way.** A small liquid-glass capsule at the bottom of whichever screen you
+  are working on, a live camera view while you dictate, and nothing else the rest of the time.
+  Hover it to start a take with a click, cancel or stop one, or open your recent dictations
+  (click one to paste it again, or copy it). The glass blurs what is really behind it, which
+  means the capsule is left out of screen recordings and shares; set `"pill_glass": false` to
+  record it.
 
 <div align="center">
-<img src="docs/states.png" alt="Capsule states: idle, listening, thinking, pasted, face the camera, starting" width="840">
+<img src="docs/states.png" alt="Capsule states: idle, starting, reading lips, hearing you, thinking, pasted text, face the camera, too short" width="900">
 </div>
 
 ## How it works
@@ -109,12 +119,14 @@ Your own settings go in `config.json` (not committed): custom words, hotkey, cam
 |---|---|
 | `dictate.py` | The app: hotkey, camera, mic, choosing the mode, paste |
 | `hub.py` | Home window |
-| `sd/engine.py` | Lip reading: resampling to 25 fps, mouth crops, top-5 guesses |
+| `sd/engine.py`, `sd/fastdecode.py` | Lip reading: resampling to 25 fps, mouth crops, top-5 guesses, fast decoding |
 | `sd/voice.py` | Whisper, noise analysis, the lip and sound sync check |
 | `sd/cleanup.py`, `sd/claude.py`, `sd/textclean.py` | Clean-up with Claude Haiku, a local LLM or rules |
-| `sd/pill.py` | The capsule: a per-pixel-alpha layered window drawn with PIL |
+| `sd/pill.py` | The capsule and its recent list: per-pixel-alpha layered windows drawn with PIL |
+| `sd/glass.py` | Liquid glass: backdrop capture, blur, rim lens and light, monitor and DPI lookup |
 | `sd/preview.py`, `sd/tracking.py` | Live camera view and face-mesh drawing |
 | `train_record.py`, `train_finetune.py` | Training session and fine-tune |
+| `sd/fixlast.py` | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd>: correct the last take and keep it as training data |
 | `tools/` | Benchmarks, checks, the capsule demo and the README media |
 | `pipelines/`, `espnet/` | The Auto-AVSR model code, via Chaplin |
 

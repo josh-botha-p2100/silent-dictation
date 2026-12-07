@@ -11,6 +11,9 @@ DEFAULTS = {
     "hotkey": ["ctrl", "alt"],
     "tap_ms": 250,  # shorter than this is a tap, longer is a hold
     "double_tap_ms": 400,  # the second tap must come within this
+    # Fix last: opens a box to correct the last lip-read take and keep it as training data.
+    # An empty list turns it off.
+    "fix_hotkey": ["ctrl", "alt", "f"],
     # Camera. It opens on each press and closes as soon as watching ends (0 s). Raise
     # this to keep it open a while for faster starts (the camera light stays on).
     "camera_index": 0,
@@ -19,12 +22,19 @@ DEFAULTS = {
     "camera_width": 1280,
     "camera_height": 720,
     "keep_camera_warm_s": 0,
-    # Voice: record the mic alongside the camera. Quiet room = voice (Whisper + OpenWhispr-style
-    # clean-up); noisy = voice + lips combined; no sound, or sound that does not move with your
-    # lips (someone else talking) = lips only.
+    # Auto uses voice when confident and lip alternatives when uncertain. Use silent
+    # around other speakers; lip/audio correlation cannot identify whose voice it is.
+    "input_mode": "auto",  # "auto", "voice" (mic only), or "silent" (camera only)
     "use_mic": True,
     # Live camera view with tracking lines while you dictate.
     "show_camera": True,
+    # The capsule is liquid glass over what is really behind it. That needs the capsule left
+    # out of screen capture, so it does not show in recordings or screen shares. Set false to
+    # record it: a frosted tint instead.
+    "pill_glass": True,
+    # Run this command after each paste with {"text": ..., "at": ...} on stdin, for example to
+    # keep a log in another app. A list, like ["node", "my-logger.mjs"]. Empty: off.
+    "send_command": [],
     # Show "Face the camera" when the head is turned more than this (0.25 is about 20 degrees).
     "turn_warn": 0.25,
     # Clips shorter or longer than this are not read.
@@ -37,12 +47,24 @@ DEFAULTS = {
     "use_lm": True,  # the separate English language model used while decoding
     "nbest": 5,
     "threads": 8,
+    # Takes at least this long are decoded by CTC candidates + one rescoring pass instead of
+    # the step-by-step beam search: about the same accuracy from 4 s up, 4 to 7x faster.
+    # Shorter takes keep the beam search, which is more accurate on them. 0 = always beam.
+    # 4 s chosen by Josh on 4 Dec (at 4.6 s: 35.1% vs 34.3% words wrong, 1.0 s vs 4.2 s).
+    "fast_decode_after_s": 4,
+    # Score bonus per word piece when ranking the beam's guesses. The model prefers guesses
+    # that drop sentence endings; 0.5 took held-out short takes from 31.5% to 29.0% wrong
+    # (0.25 to 1.0 all helped; 2.0 hurt). 0 = the model's own ranking.
+    "length_bonus": 0.5,
     # Clean-up: "auto" = Claude Haiku if a key is saved (home window, Connect Claude), else
     # Ollama if it is running, else "basic". Or force "claude", "ollama", "basic" or "none".
     "cleanup": "auto",
     "claude_model": "claude-haiku-5-5",
     "claude_effort": "low",
     "claude_timeout_s": 8,
+    # After a cold start the Claude library loads in the background (up to a minute). A take
+    # made before it is ready waits this long, then uses the local clean-up instead.
+    "claude_load_wait_s": 10,
     "ollama_url": "http://127.0.0.1:11434",
     "ollama_model": "qwen3:4b",
     "ollama_timeout_s": 20,

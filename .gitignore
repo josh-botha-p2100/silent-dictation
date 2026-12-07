@@ -48,3 +48,8 @@ models/
 models/
 training/prompts.txt
 training/prompts2.txt
+training/fixes.jsonl
+
+# Local integrations (not part of the public app)
+local/
+notepad.txt

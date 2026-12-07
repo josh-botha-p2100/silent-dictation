@@ -3,10 +3,13 @@
     start-finetune.cmd     (or .venv\\Scripts\\python.exe train_finetune.py)
 
 What it does:
-1. Holds back every 6th recording as a test set the model never trains on.
+1. Holds back every 6th sentence as a test set the model never trains on. Your real
+   dictations, fixed with Ctrl+Alt+F (training/fixes.jsonl), join in the same way and are
+   also scored on their own, since real use is what the model has to get better at.
 2. Measures the base model's word error rate (WER) on that test set.
 3. Trains on the rest for a few rounds (epochs), testing after each.
-4. Keeps the best round. If it beats the base model, it switches the app to your model
+4. Keeps the best round. If it beats the base model, and is not worse on your real
+   dictations or with your head turned, it switches the app to your model
    (config.json "model_config": "configs/josh.ini"). Delete that line to go back.
 
 Only the part that looks at lips (visual front end + encoder) learns; the part that knows
@@ -40,6 +43,7 @@ from espnet.nets.pytorch_backend.transformer.mask import target_mask  # noqa: E4
 TRAIN = os.path.join(ROOT, "training")
 CLIPS = os.path.join(TRAIN, "clips")
 LABELS = os.path.join(TRAIN, "labels.jsonl")
+FIXES = os.path.join(TRAIN, "fixes.jsonl")  # real dictations corrected with Ctrl+Alt+F
 BASE_DIR = os.path.join(ROOT, "benchmarks", "LRS3", "models", "LRS3_V_WER19.1")
 OUT_DIR = os.path.join(ROOT, "benchmarks", "LRS3", "models", "JOSH")
 OUT_INI = os.path.join(ROOT, "configs", "josh.ini")
@@ -121,6 +125,39 @@ def loss_for(model, x, ids):
     return a * loss_ctc + (1 - a) * loss_att
 
 
+def read_jsonl(path):
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def load_items(labels=LABELS, fixes=FIXES, clips=CLIPS):
+    """Scripted recordings first, then real dictations, so adding real takes never moves a
+    scripted sentence between the training and test sets. Returns (items, skipped)."""
+    items, skipped = [], 0
+    for real, path in ((False, labels), (True, fixes)):
+        for r in read_jsonl(path):
+            ref = normalise(r.get("text", ""))
+            clip = os.path.join(clips, r["id"] + ".npz")
+            # Digits are not in the model's word pieces, and a missing clip has nothing to learn.
+            if not ref or re.search(r"[0-9]", ref) or not os.path.isfile(clip):
+                skipped += 1
+                continue
+            items.append({"ref": ref, "crops": np.load(clip)["crops"], "real": real,
+                          "look": r.get("look", "camera"), "head_turn": r.get("head_turn")})
+    return items, skipped
+
+
+def split(items):
+    """Every take of every 6th sentence is test only, so nothing a test sentence says is
+    ever trained on."""
+    texts = list(dict.fromkeys(it["ref"] for it in items))
+    test_texts = set(texts[::6])
+    return ([it for it in items if it["ref"] not in test_texts],
+            [it for it in items if it["ref"] in test_texts])
+
+
 def turned(it):
     return it.get("look", "camera") != "camera" or abs(it.get("head_turn") or 0) > 0.15
 
@@ -128,13 +165,13 @@ def turned(it):
 def evaluate(reader, items):
     """Word error rate overall, facing the camera, and with the head turned."""
     reader.model.model.eval()
-    tally = {"all": [0, 0], "facing": [0, 0], "turned": [0, 0]}
+    tally = {"all": [0, 0], "facing": [0, 0], "turned": [0, 0], "real": [0, 0]}
     examples = []
     for it in items:
         guesses = reader.decode(to_input(it["crops"], train=False))
         hyp = normalise(guesses[0][0]) if guesses else ""
         e, n = wer(it["ref"], hyp)
-        for key in ("all", "turned" if turned(it) else "facing"):
+        for key in ("all", "turned" if turned(it) else "facing") + (("real",) if it.get("real") else ()):
             tally[key][0] += e
             tally[key][1] += n
         examples.append((it["ref"], hyp))
@@ -144,9 +181,9 @@ def evaluate(reader, items):
 
 def fmt(rates):
     parts = [f"{rates['all']:.1%} overall"]
-    for k in ("facing", "turned"):
+    for k, name in (("facing", "facing"), ("turned", "turned"), ("real", "real dictation")):
         if rates.get(k) is not None:
-            parts.append(f"{rates[k]:.1%} {k}")
+            parts.append(f"{rates[k]:.1%} {name}")
     return ", ".join(parts)
 
 
@@ -190,14 +227,11 @@ def main():
                               .astype(np.uint8) for i in range(60)])
             items.append({"ref": normalise("Thanks, that works for me."), "crops": crops})
     else:
-        with open(LABELS, encoding="utf-8") as f:
-            recs = [json.loads(line) for line in f if line.strip()]
-        items = []
-        for r in recs:
-            p = os.path.join(CLIPS, r["id"] + ".npz")
-            if os.path.isfile(p):
-                items.append({"ref": normalise(r["text"]), "crops": np.load(p)["crops"],
-                              "look": r.get("look", "camera"), "head_turn": r.get("head_turn")})
+        items, skipped = load_items()
+        n_real = sum(it["real"] for it in items)
+        if n_real or skipped:
+            log(f"{n_real} of {len(items)} clips are your real dictations"
+                + (f"; skipped {skipped} (numbers as digits, or the clip is missing)" if skipped else "") + ".")
         if len(items) < a.min_clips:
             log(f"Only {len(items)} recordings. Record at least {a.min_clips} (100+ is better) first.")
             progress(stage="done", note=f"Record at least {a.min_clips} sentences first ({len(items)} so far).")
@@ -205,10 +239,7 @@ def main():
     # Hold back whole sentences: every take of every 6th sentence, at every angle, is test
     # only. Last time the test shared sentences' style with training and looked better than
     # real use, so nothing a test sentence says is ever trained on.
-    texts = list(dict.fromkeys(it["ref"] for it in items))
-    test_texts = set(texts[::6])
-    val = [it for it in items if it["ref"] in test_texts]
-    train = [it for it in items if it["ref"] not in test_texts]
+    train, val = split(items)
     if a.smoke:
         val, train = items[:1], items[1:]
     for it in train + val:
@@ -279,9 +310,16 @@ def main():
     if a.smoke:
         log("Smoke test done (nothing saved).")
         return
-    turned_worse = (best_rates.get("turned") is not None and base_rates.get("turned") is not None
-                    and best_rates["turned"] > base_rates["turned"])
-    if best_state is not None and (base_wer - best_wer < a.min_gain or turned_worse):
+    def worse(k):
+        return best_rates.get(k) is not None and base_rates.get(k) is not None and best_rates[k] > base_rates[k]
+
+    # Real dictation is the point: a model that only wins on scripted sentences is not used.
+    # Below about 30 test words a single slip decides it, so the rule waits until then.
+    real_words = sum(len(it["ref"].split()) for it in val if it.get("real"))
+    real_worse = worse("real") and real_words >= 30
+    if worse("real") and not real_worse:
+        log(f"Worse on your real dictations, but only {real_words} test words, so not counted yet.")
+    if best_state is not None and (base_wer - best_wer < a.min_gain or worse("turned") or real_worse):
         log(f"Best round {fmt(best_rates)} vs base {fmt(base_rates)}: not clearly better, so not switching.")
         best_state = None
     if best_state is None:

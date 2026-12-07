@@ -1,11 +1,17 @@
-"""What the camera sees, drawn so you can watch it work: green face-mesh lines (lip outline
-bright, face and eyes faint), the box the lip model actually reads, the mouth patch it gets,
-and how far your head is turned. Used by the dictation preview and the training window."""
+"""What the camera sees, drawn so you can watch it work: the face mesh as fine
+hairlines (lips bright, face and eyes faint), corner marks on the patch the lip model actually
+reads, the mouth patch it gets, and how far your head is turned. Used by the dictation
+preview and the training window.
+
+Drawn after the frame is scaled to the view, with anti-aliased lines placed to 1/16 of a
+pixel. Until 4 Dec it was drawn on the 640 x 360 frame and then shrunk, which turned the
+four alignment points into 7 px blobs and the lips into a solid green shape (Josh: "cleaner,
+more precision, smaller particles")."""
 import os
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image
 
 from .config import ROOT
 from .engine import head_turn
@@ -16,9 +22,10 @@ _REF = np.load(os.path.join(ROOT, "pipelines", "detectors", "mediapipe", "20word
 STABLE = np.vstack([_REF[36:42].mean(0), _REF[42:48].mean(0), _REF[31:36].mean(0), _REF[48:68].mean(0)])
 HALF = 48  # the model reads a 96 x 96 patch around the mouth
 
-LIP = (74, 222, 128, 255)
-FACE = (74, 222, 128, 110)
-BOX = (255, 255, 255, 230)
+GREEN = (74, 222, 128)
+WHITE = (255, 255, 255)
+SHIFT = 4  # cv2 fixed point: coordinates in 1/16 px
+ONE = 1 << SHIFT
 
 
 class Mesh:
@@ -75,27 +82,73 @@ def mouth_patch(grey, kp):
     return patch if patch.size else None
 
 
+def _fx(p):
+    return int(round(float(p[0]) * ONE)), int(round(float(p[1]) * ONE))
+
+
+def _line(img, a, b, color, width=1):
+    cv2.line(img, _fx(a), _fx(b), color, width, cv2.LINE_AA, SHIFT)
+
+
+def _dot(img, p, r, color):
+    cv2.circle(img, _fx(p), max(1, int(round(r * ONE))), color, -1, cv2.LINE_AA, SHIFT)
+
+
+def _blend(base, layer, alpha):
+    return cv2.addWeighted(layer, alpha, base, 1.0 - alpha, 0)
+
+
+def _brackets(img, quad, color, frac=0.2, width=1):
+    """Corner marks on a (possibly rotated) box, like a camera's focus frame."""
+    for i in range(4):
+        c, nxt, prv = quad[i], quad[(i + 1) % 4], quad[i - 1]
+        _line(img, c, c + (nxt - c) * frac, color, width)
+        _line(img, c, c + (prv - c) * frac, color, width)
+
+
 def draw(rgb, mesh_pts, kp, mesh, size, mirror=True):
-    """Camera frame with the tracking drawn on, resized to `size` (w, h), mirrored like a
-    selfie view. `kp` and `mesh_pts` are in `rgb` pixel coordinates."""
-    img = Image.fromarray(rgb).convert("RGB")
-    d = ImageDraw.Draw(img, "RGBA")
-    scale = max(1, img.width // 320)
+    """Camera frame with the tracking drawn on, at `size` (w, h), mirrored like a selfie
+    view. `kp` and `mesh_pts` are in `rgb` pixel coordinates. Dotting all 468 landmarks was
+    tried on 4 Dec and turned down: Josh kept it clean."""
+    w, h = size
+    src_h, src_w = rgb.shape[:2]
+    frame = cv2.resize(np.ascontiguousarray(rgb), (w, h), interpolation=cv2.INTER_AREA)
+    if mirror:
+        frame = cv2.flip(frame, 1)
+    frame = cv2.convertScaleAbs(frame, alpha=0.88)  # a touch darker so the hairlines read
+    sx, sy = w / src_w, h / src_h
+    lw = max(1, int(round(w / 480)))  # 1 px in the dictation view, 2 in a view 720+ px wide
+
+    def to_view(p):
+        p = np.asarray(p, np.float64) * (sx, sy)
+        if mirror:
+            p[..., 0] = (w - 1) - p[..., 0]
+        return p
+
     if mesh_pts is not None and mesh is not None:
+        pts = to_view(mesh_pts)
+        faint = frame.copy()
         for a, b in mesh.faint:
-            d.line([tuple(mesh_pts[a]), tuple(mesh_pts[b])], fill=FACE, width=scale)
-        for a, b in mesh.lips:
-            d.line([tuple(mesh_pts[a]), tuple(mesh_pts[b])], fill=LIP, width=2 * scale)
+            _line(faint, pts[a], pts[b], GREEN, lw)
+        frame = _blend(frame, faint, 0.5)
+        lips = frame.copy()
+        for a, b in mesh.lips:  # outer and inner lip lines, no fill
+            _line(lips, pts[a], pts[b], GREEN, lw)
+        frame = _blend(frame, lips, 0.9)
     if kp is not None:
         box = mouth_box(kp)
+        marks = frame.copy()
         if box is not None:
-            d.polygon([tuple(p) for p in box], outline=BOX, width=2 * scale)
-        for x, y in kp:
-            r = 3 * scale
-            d.ellipse([x - r, y - r, x + r, y + r], fill=LIP)
-    if mirror:
-        img = ImageOps.mirror(img)
-    return img.resize(size, Image.BILINEAR)
+            quad = to_view(box)
+            for i in range(4):  # the whole patch, barely there
+                _line(marks, quad[i], quad[(i + 1) % 4], WHITE, lw)
+            frame = _blend(frame, marks, 0.18)
+            marks = frame.copy()
+            _brackets(marks, quad, WHITE, 0.2, lw)
+        for p in to_view(kp):  # eyes, nose, mouth: what the lip model aligns on
+            _dot(marks, p, 1.3 * lw, WHITE)
+        frame = _blend(frame, marks, 0.92)
+    return Image.fromarray(frame)
 
 
 def turn_words(kp, warn=0.25):

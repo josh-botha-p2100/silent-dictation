@@ -29,26 +29,40 @@ def talking(t):
     return min(1.0, syll * gap)
 
 
+def history(t0, scale=1.0, n=16):
+    """What the capsule would have sampled from talking() over the last n x 40 ms."""
+    return [talking(t0 - i * 0.04) * scale for i in range(n)]
+
+
 def sheet(scale):
     r = Renderer(scale)
-    shots = [
-        ("idle", 0.0, "", 0.0, True), ("starting", 0.2, "", 0.0, False),
-        ("listen", 0.3, "", 0.15, True), ("listen", 0.9, "", 0.85, True),
-        ("think", 0.4, "", 0, True), ("think", 1.6, "", 0, True),
-        ("done", 0.0, "Pasted", 0, True), ("warn", 0.5, "Face the camera", 0, True),
-        ("note", 0.0, "Too short", 0, True),
+    long_text = "Can you send Sam the updated board pack before the meeting on Thursday afternoon?"
+    shots = [  # state, t, word, level, live, hist, voice (0 camera, 1 mic)
+        ("idle", 0.0, "", 0.0, True, None, 0), ("starting", 0.2, "", 0.0, False, None, 0),
+        ("listen", 0.31, "", 0.2, True, history(0.31, 0.25), 0),  # quiet mouthing
+        ("listen", 0.9, "", 0.8, True, history(0.9), 0),  # wide mouthing
+        ("listen", 0.55, "", 0.7, True, history(0.55, 0.9), 1),  # speaking
+        ("think", 0.5, "", 0, True, None, 0), ("think", 0.9, "", 0, True, None, 0),
+        ("done", 0.0, "How can we make this more accurate?", 0, True, None, 0),
+        ("done", 0.0, long_text, 0, True, None, 0),
+        ("warn", 0.5, "Face the camera", 0, True, None, 0), ("note", 0.0, "Too short", 0, True, None, 0),
+        ("done", 0.0, "Pasted", 0, True, None, 0),
     ]
     frames, times = [], []
-    for state, t, word, level, live in shots:
+    for state, t, word, level, live, hist, voice in shots:
         w, h = SIZES[state]
+        if state == "done":
+            word = r.fit(word)
+            w = r.done_width(word)
         t0 = time.perf_counter()
-        img = r.render(state, w, h, 1.0, 1.0 if state != "idle" else 0.0, t, level, word, 1.0, live)
+        img = r.render(state, w, h, 1.0, 1.0 if state != "idle" else 0.0, t, level, word, 1.0, live,
+                       hist=hist, voice=voice)
         times.append((state, (time.perf_counter() - t0) * 1000))
         bg = Image.new("RGBA", img.size, (232, 234, 238, 255) if len(frames) % 2 else (40, 44, 52, 255))
         bg.alpha_composite(img)
         frames.append(bg)
     W, H = frames[0].size
-    out = Image.new("RGB", (W * 3, H * 3), "white")
+    out = Image.new("RGB", (W * 3, H * ((len(frames) + 2) // 3)), "white")
     for i, f in enumerate(frames):
         out.paste(f.convert("RGB"), ((i % 3) * W, (i // 3) * H))
     path = os.path.join(ROOT, ".shots", "pill-sheet.png")
@@ -68,15 +82,18 @@ def live():
     root.withdraw()
     cam = FakeCamera()
     pill = Pill(root, cam, root.winfo_fpixels("1i") / 96.0)
-    script = [("idle", 1.6), ("starting", 0.7), ("watching", 3.4), ("reading", 2.6), ("pasted", 1.6)]
+    script = [("idle", 1.6), ("starting", 0.7), ("watching", 4.4), ("reading", 1.8), ("pasted", 2.6)]
     state = {"i": 0, "t0": time.perf_counter()}
+    # Mouthing for the first 2 s of watching (camera icon), then speaking (mic icon).
+    pill.source_fn = lambda: ("voice" if script[state["i"]][0] == "watching"
+                              and time.perf_counter() - state["t0"] > 2.0 else "lips")
 
     def step():
         kind, dur = script[state["i"]]
         if kind == "idle":
             pill.hide()
         else:
-            pill.show(kind, "Pasted" if kind == "pasted" else "")
+            pill.show(kind, "How can we make this more accurate?" if kind == "pasted" else "")
         state["t0"] = time.perf_counter()
         root.after(int(dur * 1000), advance)
 

@@ -13,7 +13,9 @@ sys.path.insert(0, ROOT)
 from PIL import Image, ImageDraw  # noqa: E402
 
 from sd.pill import SIZES, Renderer, Tween, _font  # noqa: E402
-from tools.pilldemo import talking  # noqa: E402
+from tools.pilldemo import history, talking  # noqa: E402
+
+PASTED = "How can we make this more accurate?"
 
 DOCS = os.path.join(ROOT, "docs")
 SCALE = 2.0
@@ -36,10 +38,13 @@ def gif():
     timeline = [("idle", 0.8), ("listen", 3.2), ("think", 2.2), ("done", 1.4), ("idle", 0.8)]
     tw, th = Tween(SIZES["idle"][0]), Tween(SIZES["idle"][1])
     content = Tween(0.0)
-    frames, t, level = [], 0.0, 0.0
+    frames, t, level, hist = [], 0.0, 0.0, []
     bg = backdrop((r.W, r.H))
+    pasted = r.fit(PASTED)
     for state, dur in timeline:
         w, h = SIZES[state]
+        if state == "done":
+            w = r.done_width(pasted)
         grow = state != "idle"
         tw.to(w, 0.46 if grow else 0.32, t)
         th.to(h, 0.46 if grow else 0.32, t)
@@ -56,8 +61,10 @@ def gif():
             else:
                 target = 0.0
             level += (target - level) * (1 - math.exp(-(1 / fps) * 22))
+            hist = [level] + hist[:15]  # one sample a frame = every 40 ms, as the capsule does
             img = r.render(state, tw.value(t), th.value(t), 1.0, content.value(t), t, level,
-                           "Pasted" if state == "done" else "", min(1.0, (t - start) / 0.28), True)
+                           pasted if state == "done" else "", min(1.0, (t - start) / 0.28), True,
+                           hist=hist, voice=0.0)
             frame = bg.copy()
             frame.alpha_composite(img)
             frames.append(frame.convert("RGB"))
@@ -70,17 +77,24 @@ def gif():
 
 def states():
     r = Renderer(SCALE)
-    shots = [("idle", "Idle", 0.0, "", 0.0), ("listen", "Listening", 0.6, "", 0.8),
-             ("think", "Thinking", 1.1, "", 0.0), ("done", "Pasted", 0.0, "Pasted", 0.0),
-             ("warn", "Head turned", 0.4, "Face the camera", 0.0), ("starting", "Starting", 0.2, "", 0.0)]
+    shots = [  # state, label, t, word, level, hist, voice
+        ("idle", "Idle", 0.0, "", 0.0, None, 0), ("starting", "Starting", 0.2, "", 0.0, None, 0),
+        ("listen", "Reading lips", 0.9, "", 0.8, history(0.9), 0),
+        ("listen", "Hearing you", 0.55, "", 0.7, history(0.55, 0.9), 1),
+        ("think", "Thinking", 0.8, "", 0.0, None, 0), ("done", "Pasted", 0.0, r.fit(PASTED), 0.0, None, 0),
+        ("warn", "Head turned", 0.4, "Face the camera", 0.0, None, 0),
+        ("note", "Too short", 0.0, "Too short", 0.0, None, 0)]
     label_font = _font(int(13 * SCALE))
     cw, ch = r.W, r.H + int(26 * SCALE)
-    sheet = backdrop((cw * 3, ch * 2))
+    sheet = backdrop((cw * 4, ch * 2))
     d = ImageDraw.Draw(sheet)
-    for i, (state, label, t, word, level) in enumerate(shots):
+    for i, (state, label, t, word, level, hist, voice) in enumerate(shots):
         w, h = SIZES[state]
-        img = r.render(state, w, h, 1.0, 0.0 if state == "idle" else 1.0, t, level, word, 1.0, state != "starting")
-        x, y = (i % 3) * cw, (i // 3) * ch
+        if state == "done":
+            w = r.done_width(word)
+        img = r.render(state, w, h, 1.0, 0.0 if state == "idle" else 1.0, t, level, word, 1.0, state != "starting",
+                       hist=hist, voice=voice)
+        x, y = (i % 4) * cw, (i // 4) * ch
         sheet.alpha_composite(img, dest=(x, y))
         tw = d.textlength(label, font=label_font)
         d.text((x + (cw - tw) / 2, y + r.H - int(4 * SCALE)), label, font=label_font, fill=(150, 156, 166))
