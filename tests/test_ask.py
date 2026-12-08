@@ -92,6 +92,35 @@ class SearchTests(unittest.TestCase):
         hits = [h for h in ix.search("yesterday afternoon", TODAY) if h["title"] == "2026-12-07"]
         self.assertIn("entry 59", hits[-1]["text"])  # the last (afternoon) lines are there too
 
+    def test_a_long_day_keeps_the_part_asked_about(self):
+        # 400 lines, about 34 KB: more than one question's budget for a day
+        lines = "\n".join(f"- [Claude {8 + i // 40}:{i % 60:02d}] entry {i} about a long piece of work that took most of the hour"
+                          for i in range(400))
+        with open(os.path.join(self.root, "04 - Daily Notes", "2026-12-07.md"), "w", encoding="utf-8") as f:
+            f.write("# 2026-12-07\n" + lines + "\n")
+        ix = Index([self.root], cache=self.cache)
+        ix.refresh()
+
+        def day(q):
+            return "\n".join(h["text"] for h in ix.search(q, TODAY) if h.get("day"))
+
+        late = day("what did I do yesterday after 4pm")
+        self.assertIn("entry 399", late)
+        self.assertNotIn("entry 0 ", late)
+        self.assertLessEqual(len(late), ask.DAY_CONTEXT + 2 * ask.CHUNK)
+        self.assertIn("entry 399", day("yesterday arvo"))
+        early = day("yesterday morning")
+        self.assertIn("entry 0 ", early)
+        self.assertNotIn("entry 399", early)
+
+    def test_sync_conflict_copies_are_not_searched(self):
+        with open(os.path.join(self.root, "01 - Projects", "Robin voice agent (conflict 2026-12-07 1517).md"), "w",
+                  encoding="utf-8") as f:
+            f.write("# Robin\nAn older copy: the Voicebox agent is blocked, out of credits.\n")
+        ix = Index([self.root], cache=self.cache)
+        ix.refresh()
+        self.assertFalse(any("conflict" in h["path"] for h in ix.search("Voicebox agent blocked", TODAY)))
+
     def test_changes_are_picked_up_and_the_cache_reused(self):
         ix = Index([self.root], cache=self.cache)
         self.assertEqual(ix.refresh(), 4)
@@ -128,6 +157,19 @@ class AnswerTests(unittest.TestCase):
         self.assertIn("Josh", system)
         self.assertIn("Tuesday 8 December 2026", user)
         self.assertIn("Voicebox is out of credits", user)
+
+    def test_a_whole_13kb_day_reaches_claude(self):
+        os.makedirs(os.path.join(self.root, "04 - Daily Notes"))
+        lines = "\n".join(f"- [Claude {9 + i // 20}:{(i * 3) % 60:02d}] entry {i} about Robin and a long piece of work"
+                          for i in range(170))  # about 13.5 KB, the 7 Dec note's size
+        with open(os.path.join(self.root, "04 - Daily Notes", "2026-12-07.md"), "w", encoding="utf-8") as f:
+            f.write("# 2026-12-07\n" + lines + "\n")
+        self.claude._text_call.return_value = '{"answer": "Lots.", "used": [1]}'
+        self.asker.ask("what did I do yesterday about the Voicebox credits", TODAY)
+        user = self.claude._text_call.call_args.args[1]
+        self.assertIn("entry 0 ", user)
+        self.assertIn("entry 169 ", user)  # cut at 12,000 characters before 8 Dec
+        self.assertIn("Voicebox is out of credits", user)  # other notes still come along
 
     def test_no_claude_still_lists_the_closest_notes(self):
         self.claude.available.return_value = False
