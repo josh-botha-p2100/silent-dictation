@@ -1,16 +1,24 @@
-"""The notepad that opens from the capsule's bubble: a pad to dictate or type into, and your
-recent dictations under it. Click a recent line to copy it, or Add to put it in the pad.
+"""The box that opens beside the capsule, with two tabs.
+
+Ask: a question about your work, typed or dictated (a dictation into the empty question asks
+it at once); the answer comes from your own notes (sd/ask.py) with the notes it used under it,
+click one to open it.
+
+Notepad: a pad to dictate or type into, and your recent dictations under it. Click a recent
+line to copy it, or Add to put it in the pad.
 
 While the notepad has the keyboard, a finished dictation goes straight into the pad at the
 cursor instead of being pasted with Ctrl+V; the line under the title says whether it will.
 The pad is kept in notepad.txt (local, gitignored) so it is still there next time.
 
-Look: a white sheet with Windows 11 rounded corners and a hairline border; the pad is a soft
-grey well with rounded corners (drawn with PIL so the edges are smooth); one type family,
+Look: a sheet with Windows 11 rounded corners and a hairline border, white in light mode and
+near-black in dark mode (it follows the capsule, which follows Windows); the pad is a soft
+well with rounded corners (drawn with PIL so the edges are smooth); one type family,
 headings at semibold; tabular word count; rows tint on hover. Opaque, not glass: it holds text.
 """
 import ctypes
 import os
+import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -23,14 +31,21 @@ PAD_FILE = os.path.join(ROOT, "notepad.txt")
 SIZE = (360, 500)  # logical px
 PAD_H = 176  # the pad's well
 
-SURFACE = "#ffffff"
-WELL = "#f4f5f7"
-INK = "#15171a"
-MUTED = "#6b7178"
-FAINT = "#9aa0a6"
-LINE = "#e8eaed"
-HOVER = "#f4f5f7"
-GOOD = "#16a34a"
+PALETTES = {
+    True: dict(SURFACE="#ffffff", WELL="#f4f5f7", INK="#15171a", MUTED="#6b7178", FAINT="#9aa0a6",
+               LINE="#e8eaed", HOVER="#f4f5f7", GOOD="#16a34a", SELECT="#d3e3fd", BORDER=0x00EDEAE8),
+    False: dict(SURFACE="#1c1d20", WELL="#26272b", INK="#ececee", MUTED="#a2a7ad", FAINT="#787e85",
+                LINE="#303236", HOVER="#26272b", GOOD="#4ade80", SELECT="#2f4a6e", BORDER=0x00363330),
+}
+SURFACE = WELL = INK = MUTED = FAINT = LINE = HOVER = GOOD = SELECT = BORDER = None
+
+
+def use_theme(light):
+    """Set the colours for light (True) or dark (False) before building a window."""
+    globals().update(PALETTES[bool(light)])
+
+
+use_theme(True)
 FONT = "Segoe UI Variable Text"
 SEMIBOLD = "Segoe UI Semibold"  # headings top out at 600; tk "bold" is 700
 
@@ -59,7 +74,8 @@ def rounded(w, h, r, fill, bg, ss=4):
 class Link(tk.Label):
     """A small text button: muted until the pointer is on it, then ink on a soft fill."""
 
-    def __init__(self, parent, text, command, size=9, font=FONT, fg=MUTED, bg=SURFACE):
+    def __init__(self, parent, text, command, size=9, font=FONT, fg=None, bg=None):
+        fg, bg = fg or MUTED, bg or SURFACE  # read now: the theme can change between windows
         super().__init__(parent, text=text, bg=bg, fg=fg, cursor="hand2", padx=6, pady=1,
                          font=(font, size))
         self._bg, self._fg, self.command = bg, fg, command
@@ -78,7 +94,10 @@ class Link(tk.Label):
 
 
 class Notepad:
-    def __init__(self, root, scale, recent_fn=None, on_close=None):
+    def __init__(self, root, scale, recent_fn=None, on_close=None, light=True, ask_fn=None, view="ask"):
+        use_theme(light)
+        self.light = bool(light)
+        self.ask_fn = ask_fn  # (question, callback(result)) or None: asking is not set up
         self.root, self.S = root, scale
         self.recent_fn = recent_fn  # () -> [(text, unix time)], newest first
         self.on_close = on_close
@@ -93,31 +112,39 @@ class Notepad:
         win.attributes("-topmost", True)
         win.configure(bg=SURFACE)
 
-        # Header: title and close; drag it to move the window. Under it, where dictation goes.
+        # Header: the two tabs and close; drag it to move the window. Under it, what to do here.
         head = tk.Frame(win, bg=SURFACE)
         head.pack(fill="x", padx=(pad, int(10 * S)), pady=(int(14 * S), 0))
-        title = tk.Label(head, text="Notepad", bg=SURFACE, fg=INK, font=(SEMIBOLD, 12))
-        title.pack(side="left")
+        self.tabs = {}
+        for name, label in (("ask", "Ask"), ("note", "Notepad")):
+            t = tk.Label(head, text=label, bg=SURFACE, fg=MUTED, font=(SEMIBOLD, 12), cursor="hand2",
+                         padx=0)
+            t.pack(side="left", padx=(0, int(14 * S)))
+            t.bind("<ButtonRelease-1>", lambda e, n=name: (self.show_view(n), self.focus()))
+            self.tabs[name] = t
         Link(head, "✕", self.hide, size=10).pack(side="right")
-        for w in (head, title):
-            w.bind("<ButtonPress-1>", self._grab)
-            w.bind("<B1-Motion>", self._drag)
+        head.bind("<ButtonPress-1>", self._grab)
+        head.bind("<B1-Motion>", self._drag)
         st = tk.Frame(win, bg=SURFACE)
         st.pack(fill="x", padx=pad, pady=(int(2 * S), int(12 * S)))
         self.dot = tk.Label(st, text="●", bg=SURFACE, fg=FAINT, font=(FONT, 7))
         self.dot.pack(side="left")
         self.status = tk.Label(st, text="", bg=SURFACE, fg=MUTED, font=(FONT, 9))
         self.status.pack(side="left", padx=(int(4 * S), 0))
+        self.ask_view = tk.Frame(win, bg=SURFACE)
+        self.note_view = tk.Frame(win, bg=SURFACE)
+        self._build_ask(pad)
+        nv = self.note_view
 
         # The pad: a rounded grey well with the text inside it.
         ww, wh = self.w - 2 * pad, int(PAD_H * S)
         self._well = rounded(ww, wh, int(12 * S), WELL, SURFACE)
-        well = tk.Label(win, image=self._well, bg=SURFACE, bd=0)
+        well = tk.Label(nv, image=self._well, bg=SURFACE, bd=0)
         well.pack(padx=pad)
         inset = int(12 * S)
         self.text = tk.Text(well, wrap="word", relief="flat", bd=0, bg=WELL, fg=INK,
                             insertbackground=INK, insertwidth=max(1, int(1.5 * S)),
-                            selectbackground="#d3e3fd", selectforeground=INK, font=(FONT, 10),
+                            selectbackground=SELECT, selectforeground=INK, font=(FONT, 10),
                             padx=0, pady=0, undo=True, highlightthickness=0, spacing1=1, spacing2=3)
         self.text.place(x=inset, y=inset - int(2 * S), width=ww - 2 * inset, height=wh - 2 * inset)
         self.text.bind("<<Modified>>", self._modified)
@@ -125,7 +152,7 @@ class Notepad:
         self.text.bind("<FocusOut>", lambda e: self._status())
 
         # Under the pad: word count, then Clear and Copy.
-        foot = tk.Frame(win, bg=SURFACE)
+        foot = tk.Frame(nv, bg=SURFACE)
         foot.pack(fill="x", padx=(pad, pad - int(6 * S)), pady=(int(6 * S), 0))
         self.words = tk.Label(foot, text="", bg=SURFACE, fg=FAINT, font=(FONT, 8))
         self.words.pack(side="left")
@@ -134,13 +161,13 @@ class Notepad:
         Link(foot, "Clear", self._clear).pack(side="right")
 
         # Recent dictations.
-        rh = tk.Frame(win, bg=SURFACE)
+        rh = tk.Frame(nv, bg=SURFACE)
         rh.pack(fill="x", padx=pad, pady=(int(18 * S), int(4 * S)))
         tk.Label(rh, text="Recent", bg=SURFACE, fg=INK, font=(SEMIBOLD, 10)).pack(side="left")
         self.count = tk.Label(rh, text="", bg=SURFACE, fg=FAINT, font=(FONT, 9))
         self.count.pack(side="left", padx=(int(6 * S), 0))
         tk.Label(rh, text="Click to copy", bg=SURFACE, fg=FAINT, font=(FONT, 8)).pack(side="right")
-        self.canvas = tk.Canvas(win, bg=SURFACE, highlightthickness=0, bd=0)
+        self.canvas = tk.Canvas(nv, bg=SURFACE, highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True, padx=int(8 * S), pady=(0, int(10 * S)))
         self.rows = tk.Frame(self.canvas, bg=SURFACE)
         self._rows_id = self.canvas.create_window(0, 0, window=self.rows, anchor="nw")
@@ -150,6 +177,124 @@ class Notepad:
         self.row_font = tkfont.Font(family=FONT, size=9)
         self._load()
         self._count_words()
+        self.view = None
+        self.show_view(view if (view != "ask" or ask_fn) else "note")
+
+    # -- ask ---------------------------------------------------------------------------------------
+    PLACEHOLDER = "Ask about your work"
+
+    def _build_ask(self, pad):
+        S, av = self.S, self.ask_view
+        ww, wh = self.w - 2 * pad, int(40 * S)
+        self._qwell = rounded(ww, wh, int(12 * S), WELL, SURFACE)
+        qwell = tk.Label(av, image=self._qwell, bg=SURFACE, bd=0)
+        qwell.pack(padx=pad)
+        inset = int(12 * S)
+        self.q = tk.Entry(qwell, relief="flat", bd=0, bg=WELL, fg=FAINT, insertbackground=INK,
+                          insertwidth=max(1, int(1.5 * S)), selectbackground=SELECT, selectforeground=INK,
+                          font=(FONT, 10), highlightthickness=0)
+        self.q.place(x=inset, y=(wh - int(22 * S)) // 2, width=ww - 2 * inset, height=int(22 * S))
+        self.q.insert(0, self.PLACEHOLDER)
+        self.q.bind("<FocusIn>", self._q_focus)
+        self.q.bind("<FocusOut>", self._q_blur)
+        self.q.bind("<Return>", lambda e: self.ask())
+        self.a = tk.Text(av, wrap="word", relief="flat", bd=0, bg=SURFACE, fg=INK, font=(FONT, 10), height=8,
+                         padx=0, pady=0, highlightthickness=0, spacing1=1, spacing2=3, cursor="arrow",
+                         selectbackground=SELECT, selectforeground=INK)
+        self.a.pack(fill="x", padx=pad, pady=(int(14 * S), int(4 * S)))
+        self._set_answer("Ask anything about your work: what you did, what was decided, where something "
+                         "stands. Answers come from your own notes.", muted=True)
+        self.src_head = tk.Label(av, text="", bg=SURFACE, fg=INK, font=(SEMIBOLD, 10), anchor="w")
+        self.src_head.pack(fill="x", padx=pad, pady=(int(8 * S), int(2 * S)))
+        self.srcs = tk.Frame(av, bg=SURFACE)
+        self.srcs.pack(fill="both", expand=True, padx=int(8 * S), pady=(0, int(10 * S)))
+        self._asking = False
+
+    def _q_focus(self, _e=None):
+        if self.q.cget("fg") == FAINT:
+            self.q.delete(0, "end")
+            self.q.config(fg=INK)
+
+    def _q_blur(self, _e=None):
+        if not self.q.get().strip():
+            self.q.delete(0, "end")
+            self.q.insert(0, self.PLACEHOLDER)
+            self.q.config(fg=FAINT)
+
+    def question(self):
+        return "" if self.q.cget("fg") == FAINT else self.q.get().strip()
+
+    def _set_answer(self, text, muted=False):
+        self.a.config(state="normal")
+        self.a.delete("1.0", "end")
+        self.a.insert("1.0", text)
+        lines = int(self.a.index("end-1c").split(".")[0])
+        self.a.config(fg=MUTED if muted else INK, height=max(2, min(12, lines + len(text) // 52)), state="disabled")
+
+    def ask(self):
+        q = self.question()
+        if not q or self._asking:
+            return
+        if not self.ask_fn:
+            self._set_answer("Asking is not set up: add your notes folder as ask_folders in config.json.", True)
+            return
+        self._asking = True
+        self._set_answer("Thinking...", muted=True)
+        self._show_sources([], [])
+        self.ask_fn(q, self._answered)
+
+    def _answered(self, result):
+        """Called on the Tk thread with ask()'s result."""
+        self._asking = False
+        if not self.win.winfo_exists():
+            return
+        if result.get("answer"):
+            self._set_answer(result["answer"])
+        else:
+            self._set_answer(result.get("error") or "No answer came back.", muted=True)
+        self._show_sources(result.get("sources") or [], result.get("used") or [])
+        self.q.select_range(0, "end")
+
+    def _show_sources(self, sources, used):
+        for w in self.srcs.winfo_children():
+            w.destroy()
+        shown = [s for s in sources if s["n"] in used] or sources[:3]
+        self.src_head.config(text="From your notes" if shown else "")
+        S = self.S
+        for src in shown[:5]:
+            row = tk.Frame(self.srcs, bg=SURFACE, cursor="hand2")
+            row.pack(fill="x")
+            name = src["title"] + (f"  >  {src['heading']}" if src.get("heading") else "")
+            t = tk.Label(row, text=name[:70], bg=SURFACE, fg=INK, font=(SEMIBOLD, 9), anchor="w", cursor="hand2")
+            t.pack(fill="x", padx=int(10 * S), pady=(int(6 * S), 0))
+            sn = tk.Label(row, text=src.get("snippet", "")[:140], bg=SURFACE, fg=MUTED, font=(FONT, 8), anchor="w",
+                          justify="left", wraplength=int((SIZE[0] - 40) * S), cursor="hand2")
+            sn.pack(fill="x", padx=int(10 * S), pady=(0, int(6 * S)))
+            parts = (row, t, sn)
+
+            def tint(colour, parts=parts):
+                for w in parts:
+                    w.config(bg=colour)
+
+            def open_note(_e=None, path=src["path"]):
+                threading.Thread(target=lambda: os.path.isfile(path) and os.startfile(path), daemon=True).start()
+
+            for w in parts:
+                w.bind("<Enter>", lambda e, f=tint: f(HOVER))
+                w.bind("<Leave>", lambda e, f=tint: f(SURFACE))
+                w.bind("<ButtonRelease-1>", open_note)
+
+    def show_view(self, name):
+        if name == self.view:
+            return
+        self.view = name
+        for v in (self.ask_view, self.note_view):
+            v.pack_forget()
+        (self.ask_view if name == "ask" else self.note_view).pack(fill="both", expand=True)
+        for n, t in self.tabs.items():
+            t.config(fg=INK if n == name else FAINT)
+        if self.visible:
+            self._status()
 
     # -- the window ------------------------------------------------------------------------------
     def hwnd(self):
@@ -174,7 +319,7 @@ class Notepad:
 
     def focus(self):
         self.win.focus_force()
-        self.text.focus_set()
+        (self.q if self.view == "ask" else self.text).focus_set()
 
     def hide(self):
         if not self.visible:
@@ -194,7 +339,7 @@ class Notepad:
     def _frame(self):
         """Windows 11 rounded corners and a hairline border in place of the square frame."""
         h = self.hwnd()
-        for attr, val in ((33, 2), (34, 0x00EDEAE8)):  # DWMWA_WINDOW_CORNER_PREFERENCE, BORDER_COLOR
+        for attr, val in ((33, 2), (34, BORDER), (20, 0 if self.light else 1)):  # corners, border, dark mode
             try:
                 v = ctypes.c_int(val)
                 dwm.DwmSetWindowAttribute(h, attr, ctypes.byref(v), ctypes.sizeof(v))
@@ -208,12 +353,13 @@ class Notepad:
             self._status_job = None
         if not self.visible:
             return
-        if self.has_keyboard():
-            self.dot.config(fg=GOOD)
-            self.status.config(text="Dictation goes into this pad")
+        on = self.has_keyboard()
+        self.dot.config(fg=GOOD if on else FAINT)
+        if self.view == "ask":
+            self.status.config(text="Type, or hold the dictation keys to ask out loud" if on
+                               else "Click the question to ask")
         else:
-            self.dot.config(fg=FAINT)
-            self.status.config(text="Click the pad to dictate into it")
+            self.status.config(text="Dictation goes into this pad" if on else "Click the pad to dictate into it")
         self._status_job = self.win.after(500, self._status)
 
     def _grab(self, e):
@@ -229,8 +375,20 @@ class Notepad:
 
     # -- the pad ---------------------------------------------------------------------------------
     def insert(self, text):
-        """Put a dictation in at the cursor, with a space before it when it follows a word."""
+        """Put a dictation in at the cursor, with a space before it when it follows a word.
+        On the Ask tab it goes into the question; into an empty question, it asks at once."""
         if not text:
+            return
+        if self.view == "ask":
+            was_empty = not self.question()
+            self._q_focus()
+            if was_empty:
+                self.q.delete(0, "end")
+            elif not self.q.get().endswith(" "):
+                text = " " + text
+            self.q.insert("insert", text)
+            if was_empty:
+                self.ask()
             return
         before = self.text.get("insert -1c", "insert")
         if before and not before.isspace():

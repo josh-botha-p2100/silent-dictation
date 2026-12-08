@@ -1,21 +1,25 @@
 """Live camera view while dictating: your face with the green tracking lines, the mouth patch
 the lip model reads, and whether you are facing the camera. Floats above the status band and
-never takes focus. Turn it off with "show_camera": false in config.json."""
+never takes focus. Drag it anywhere (it remembers, "camera_view_offset" in config.json);
+double-click it to put it back above the capsule. Turn it off with "show_camera": false."""
 import tkinter as tk
 
 import numpy as np
 from PIL import Image, ImageTk
 
 from . import tracking
-from .overlay import BG, FG, passive, work_area
+from .overlay import BG, FG, GWL_EXSTYLE, WS_EX_TRANSPARENT, passive, user32, work_area
 
 MUTED = "#a1a7b0"
 GOOD, WARN = "#4ade80", "#f5b14c"
 
 
 class Preview:
-    def __init__(self, root, overlay, camera, turn_warn=0.25):
+    def __init__(self, root, overlay, camera, turn_warn=0.25, offset=(0, 0), on_moved=None):
         self.overlay = overlay
+        self.offset = (int(offset[0]), int(offset[1])) if offset else (0, 0)
+        self.on_moved = on_moved  # called with the new (dx, dy) after a drag
+        self._drag = None
         self.camera = camera
         self.turn_warn = turn_warn
         self.mesh = camera.mesh
@@ -48,6 +52,13 @@ class Preview:
         self.win.geometry(f"{self.w}x{self.h}+{x}+{y}")
         self.win.update_idletasks()
         passive(self.win)
+        self._take_clicks()
+        for w in (self.win, self.view, self.patch, self.status):
+            w.bind("<ButtonPress-1>", self._press)
+            w.bind("<B1-Motion>", self._move)
+            w.bind("<ButtonRelease-1>", self._release)
+            w.bind("<Double-Button-1>", self._reset)
+            w.configure(cursor="fleur")
         self.active = False
         self._job = None
 
@@ -55,8 +66,46 @@ class Preview:
         """Just above the capsule, on whichever screen it is on now."""
         if not hasattr(self.overlay, "anchor"):
             return
+        x, y = self._home()
+        self.win.geometry(f"{self.w}x{self.h}+{x + self.offset[0]}+{y + self.offset[1]}")
+
+    def _home(self):
+        """Centred just above the capsule."""
         cx, top = self.overlay.anchor()
-        self.win.geometry(f"{self.w}x{self.h}+{cx - self.w // 2}+{top - int(12 * self.s) - self.h}")
+        return cx - self.w // 2, top - int(12 * self.s) - self.h
+
+    def _take_clicks(self):
+        """passive() makes it click-through; the view takes clicks (for dragging) but still never
+        takes focus, so typing stays in your app."""
+        hwnd = user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+        ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT)
+
+    def _press(self, e):
+        self._drag = (e.x_root, e.y_root, self.win.winfo_x(), self.win.winfo_y())
+
+    def _move(self, e):
+        if self._drag:
+            x0, y0, wx, wy = self._drag
+            self.win.geometry(f"+{wx + e.x_root - x0}+{wy + e.y_root - y0}")
+
+    def _release(self, e):
+        if not self._drag or not hasattr(self.overlay, "anchor"):
+            self._drag = None
+            return
+        self._drag = None
+        hx, hy = self._home()
+        self.offset = (self.win.winfo_x() - hx, self.win.winfo_y() - hy)
+        if self.on_moved:
+            self.on_moved(self.offset)
+
+    def _reset(self, e=None):
+        self._drag = None
+        self.offset = (0, 0)
+        if hasattr(self.overlay, "anchor"):
+            self.place()
+        if self.on_moved:
+            self.on_moved(self.offset)
 
     def start(self):
         self.place()

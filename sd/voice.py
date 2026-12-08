@@ -4,6 +4,7 @@ Loudness and lip correlation are hints, not speaker identification. Whisper's VA
 decides whether audio contains speech before attempting to decode words.
 """
 import os
+import threading
 import time
 
 import numpy as np
@@ -103,6 +104,9 @@ class Whisper:
         self.model_dir = model_dir or os.path.join(ROOT, "models", "whisper-small.en")
         self.threads = threads
         self._model = None
+        # One decode at a time: a long take is transcribed in pieces while you talk
+        # (sd/stream.py) and the wake-up call can land at the same moment.
+        self._lock = threading.Lock()
 
     def available(self):
         return os.path.isfile(os.path.join(self.model_dir, "model.bin"))
@@ -114,34 +118,43 @@ class Whisper:
             self._model = WhisperModel(self.model_dir, device="cpu", compute_type="int8", cpu_threads=self.threads)
         return self._model
 
-    def transcribe(self, audio, words=()):
-        """Returns (text, stats). stats: avg_logprob (closer to 0 is surer), no_speech, ms."""
+    def transcribe(self, audio, words=(), prior=""):
+        """Returns (text, stats). stats: avg_logprob (closer to 0 is surer), no_speech, ms.
+
+        prior: the words just before this audio (the last piece of a long take), so a
+        sentence cut in two still reads as one. no_speech is the token-weighted mean over
+        segments; one unsure moment in a clear 19 s take (max 0.42 on 8 Dec) sent it to
+        lip reading. The worst segment is kept as no_speech_max."""
         t = time.perf_counter()
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
         if not np.isfinite(audio).all():
             raise ValueError("Microphone audio contains invalid samples")
-        empty = {"whisper_ms": 0, "avg_logprob": None, "no_speech": None, "speech_seconds": 0.0}
+        empty = {"whisper_ms": 0, "avg_logprob": None, "no_speech": None, "speech_seconds": 0.0, "tokens": 0}
         # Only exact/near digital silence is skipped here. Quiet speech still reaches
         # VAD; the former peak threshold of .012 rejected soft voices and whispers.
         if audio.size == 0 or float(np.max(np.abs(audio))) <= 1e-5:
             return "", empty
-        model = self.load()
-        segments, result = model.transcribe(
-            audio, language="en", beam_size=1, best_of=1, temperature=0.0,
-            condition_on_previous_text=False, without_timestamps=True, vad_filter=True,
-            vad_parameters={"threshold": 0.35, "min_silence_duration_ms": 500, "speech_pad_ms": 250},
-            initial_prompt=word_prompt(words) or None,
-        )
-        texts, lp, ns, toks = [], [], [], 0
-        for s in segments:
-            texts.append(s.text)
-            n = max(1, len(s.tokens))
-            lp.append(s.avg_logprob * n)
-            toks += n
-            ns.append(s.no_speech_prob)
+        prompt = " ".join(x for x in (word_prompt(words), " ".join(str(prior or "").split())[-300:]) if x)
+        with self._lock:
+            model = self.load()
+            segments, result = model.transcribe(
+                audio, language="en", beam_size=1, best_of=1, temperature=0.0,
+                condition_on_previous_text=False, without_timestamps=True, vad_filter=True,
+                vad_parameters={"threshold": 0.35, "min_silence_duration_ms": 500, "speech_pad_ms": 250},
+                initial_prompt=prompt or None,
+            )
+            texts, lp, ns, toks = [], [], [], 0
+            for s in segments:  # decoding happens here, so it stays inside the lock
+                texts.append(s.text)
+                n = max(1, len(s.tokens))
+                lp.append(s.avg_logprob * n)
+                ns.append((s.no_speech_prob, n))
+                toks += n
         text = " ".join(x.strip() for x in texts).strip()
         stats = {"whisper_ms": int((time.perf_counter() - t) * 1000),
                  "avg_logprob": round(sum(lp) / toks, 3) if toks else None,
-                 "no_speech": round(max(ns), 3) if ns else None,
-                 "speech_seconds": round(result.duration_after_vad, 3)}
+                 "no_speech": round(sum(p * n for p, n in ns) / toks, 3) if toks else None,
+                 "no_speech_max": round(max(p for p, _ in ns), 3) if ns else None,
+                 "speech_seconds": round(result.duration_after_vad, 3),
+                 "tokens": toks}
         return text, stats

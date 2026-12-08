@@ -231,11 +231,13 @@ class Lens:
         self.shade = np.exp(-np.maximum(d, 0) / (5.0 * S)) * np.clip(ny, 0, 1) * (d > -0.5)  # under-lip
 
 
-def compose(frosted, mask, lens, tone, alpha, strength=1.0, opaque=0.0, region=(slice(None), slice(None))):
+def compose(frosted, mask, lens, tone, alpha, strength=1.0, opaque=0.0, region=(slice(None), slice(None)),
+            veil_k=1.0):
     """RGBA float32, straight alpha, of the glass body over `region` (a (rows, cols) slice of the
     canvas; mask must already be cut to it).
     frosted: blurred backdrop (canvas-sized) or None for the no-capture tint.
-    tone: 0 dark glass .. 1 light glass. opaque: extra tint for overlays (0..1)."""
+    tone: 0 dark glass .. 1 light glass. opaque: extra tint for overlays (0..1).
+    veil_k: under 1 thins the tint so more of what is behind shows through."""
     h, w = mask.shape
     rim, spec, shade = lens.rim[region], lens.spec[region], lens.shade[region]
     if frosted is not None:
@@ -245,7 +247,7 @@ def compose(frosted, mask, lens, tone, alpha, strength=1.0, opaque=0.0, region=(
         bent = np.full((h, w, 3), 236.0 * tone + 30.0 * (1 - tone), np.float32)
     # Tint: a veil in the glass colour, stronger for overlays.
     light_veil, dark_veil = 0.62 + 0.30 * opaque, 0.72 + 0.22 * opaque  # solid enough to read on anything
-    veil = light_veil * tone + dark_veil * (1 - tone)
+    veil = (light_veil * tone + dark_veil * (1 - tone)) * min(1.0, max(0.0, veil_k))
     colour = np.array([250, 251, 253], np.float32) * tone + np.array([20, 21, 26], np.float32) * (1 - tone)
     body = bent * (1 - veil) + colour * veil
     # Light: inner rim and top specular; a faint shade along the bottom inside edge.

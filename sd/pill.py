@@ -3,10 +3,13 @@
 It sits at the bottom centre of whichever screen you are working on (the monitor holding the
 foreground window) and moves there when you start a take.
 
-Idle it is a small drop of glass. Hover it and it opens: a record button and the hint, and a
-round bubble splits off to its right (a neck of glass stretches and snaps). The bubble opens
-the notepad (sd/notepad.py): a pad that takes your dictations while it has the keyboard, and
-your recent dictations to copy or add. While a take runs:
+Idle it is a small drop of glass with two eyes: they blink now and then and glance toward the
+pointer when it comes near (Josh, 8 Dec: "a small liquid glass pill with 2 eyes", the start of
+a small agent you can ask about your memory). Hover it and it opens: the eyes, the hint and a
+record button, and a round bubble splits off to its right (a neck of glass stretches and
+snaps). Clicking the capsule or the bubble opens the text box to its right (sd/notepad.py): a
+pad that takes your dictations while it has the keyboard, and your recent dictations to copy
+or add; the record button starts a take. While a take runs:
 - listening: a coral camera icon (reading your lips) or mic icon (hearing your voice) and
   bars showing the real input over the last half second, newest in the middle. Hovering, or
   a take started by click or double tap, shows an X (cancel) and a stop button (paste);
@@ -16,9 +19,10 @@ your recent dictations to copy or add. While a take runs:
 - warnings ("Face the camera", "No face") in amber.
 
 The glass is real: the window is left out of screen capture, so it can copy the desktop
-behind itself, blur it and bend it at the rim (sd/glass.py). The tint follows what is behind:
-light glass with ink over light apps, dark glass with white over dark ones. With
-"pill_glass": false it is a frosted tint instead, and shows up in screen recordings.
+behind itself, blur it and bend it at the rim (sd/glass.py). Light or dark follows Windows'
+own light/dark setting ("pill_tone": "system", the default), or what is behind it
+("backdrop", glass only). With "pill_glass": false it is a see-through tint instead, and shows
+up in screen recordings. "pill_size" and "pill_opacity" make it smaller and more see-through.
 
 Drawn with PIL and numpy into a per-pixel-alpha layered window. It never takes focus: clicks
 go to it only while the pointer is over the capsule, and the app you are typing in keeps the
@@ -36,6 +40,11 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from . import glass
+
+try:
+    import winreg
+except ImportError:  # not Windows
+    winreg = None
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
@@ -79,6 +88,24 @@ def _font(size, bold=True):
         if os.path.isfile(p):
             return ImageFont.truetype(p, size)
     return ImageFont.load_default()
+
+
+def windows_light():
+    """True if Windows is in light mode, False if dark, None if it cannot tell. The taskbar's
+    setting first (the capsule sits on it), then the apps' setting."""
+    if winreg is None:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+            for name in ("SystemUsesLightTheme", "AppsUseLightTheme"):
+                try:
+                    return bool(winreg.QueryValueEx(key, name)[0])
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    return None
 
 
 def ease_out(t):
@@ -179,15 +206,16 @@ class Surface:
         self._geo[key] = hit
         return hit
 
-    def body(self, parts, alpha, frosted, tone, opaque=0.0, k=0.0, strength=0.6):
+    def body(self, parts, alpha, frosted, tone, opaque=0.0, k=0.0, strength=0.6, veil_k=1.0):
         """RGBA image of shadow + glass for the shape, and its mask. Only the area round it is
         computed, and the last result is reused while nothing it depends on changed.
         strength: how bright the rim and top highlight are."""
         (c0, r0, c1, r1), m, mf, shadow, ring, lens = self.geometry(parts, k)
-        key = (self._key(parts, k), round(alpha, 2), round(tone, 2), id(frosted), opaque, round(strength, 2))
+        key = (self._key(parts, k), round(alpha, 2), round(tone, 2), id(frosted), opaque, round(strength, 2),
+               round(veil_k, 2))
         if key == self._body_key:
             return self._body.copy(), m
-        g = glass.compose(frosted, mf, lens, tone, alpha, strength=strength, opaque=opaque)
+        g = glass.compose(frosted, mf, lens, tone, alpha, strength=strength, opaque=opaque, veil_k=veil_k)
         # Shadow under the glass: ink-tinted and light on light glass, deeper on dark.
         sh_rgb = np.array([34, 29, 40], np.float32) * tone
         sh_a = shadow * (0.20 * tone + 0.45 * (1 - tone)) * alpha * (1 - mf)
@@ -220,6 +248,10 @@ class Renderer:
         self.body = _font(max(10, round(13 * scale)), bold=False)
         self.small = _font(max(9, round(11.5 * scale)), bold=False)
         self.surface = Surface(scale, self.W, self.H)
+        self.opacity = 1.0  # < 1: more see-through (the tint lets the desktop show; glass thins its veil)
+        self.eyes = True
+        self.blink = 0.0  # 0 open .. 1 shut
+        self.gaze = (0.0, 0.0)  # logical px the eyes look off centre
 
     # -- geometry ---------------------------------------------------------------------------
     def box(self, w, h):
@@ -233,7 +265,8 @@ class Renderer:
         """Logical (w, h) a state opens to. The open capsule fits its hint."""
         if state == "hover":
             tw = self.text_px(getattr(self, "hint", HINT), self.small) / self.S
-            return float(max(120, round(32 + tw + 14))), float(SIZES["hover"][1])
+            lead = 34 if self.eyes else 14  # the eyes sit before the hint
+            return float(max(120, round(lead + tw + 8 + 30))), float(SIZES["hover"][1])
         return SIZES[state]
 
     def bubble(self, w, h, split):
@@ -265,7 +298,7 @@ class Renderer:
         if b:
             out["notes"] = b[0]
         if state == "hover":
-            out["start"] = at(x0 + 16 * S, 12 * S)
+            out["start"] = at(x1 - 16 * S, 12 * S)  # record, at the right end
             return out
         if state in ("listen", "starting") and controls:
             out.update(cancel=at(x0 + 21 * S), stop=at(x1 - 21 * S))
@@ -318,7 +351,14 @@ class Renderer:
         # The smaller the drop, the more of it is rim: brighter light makes it read as glass.
         hl = h if h else 1
         strength = 0.6 + 0.5 * min(1.0, max(0.0, (24 - hl) / 8))
-        img, m = self.surface.body(parts, alpha, frosted, tone, k=MELT * S, strength=strength)
+        see = min(1.0, max(0.1, self.opacity))
+        img, m = self.surface.body(parts, alpha * (see if frosted is None else 1.0), frosted, tone, k=MELT * S,
+                                   strength=strength, veil_k=see if frosted is not None else 1.0)
+        if self.eyes and state in ("idle", "hover"):
+            # Centred on the drop, sliding to the left end as it opens.
+            open_k = content if state == "hover" else 0.0
+            ex = (x0 + x1) / 2 + ((x0 + 18 * S) - (x0 + x1) / 2) * open_k
+            self._eyes(img, ex, (y0 + y1) / 2, open_k, glass.content_colour(tone), alpha)
         if state == "idle" or content <= 0.01:
             if bub and split > 0.6:  # the bubble keeps its icon while the capsule folds
                 self._notes_icon_on(img, m, bub, split, tone, hot == "notes", notes_open)
@@ -343,7 +383,8 @@ class Renderer:
             self._notes_button(layer, btns["notes"], fg, min(1.0, (split - 0.6) / 0.4), hot == "notes", notes_open)
         if state == "hover":
             self._record_button(layer, btns["start"], fg, tone, hot == "start")
-            self._text(layer, getattr(self, "hint", HINT), lx0 + 32 * S, cy, fg, 0.86, font=self.small)
+            self._text(layer, getattr(self, "hint", HINT), lx0 + (34 if self.eyes else 14) * S, cy, fg, 0.86,
+                       font=self.small)
         elif state in ("listen", "starting"):
             self._listen(layer, box, cy, t, level, live and state == "listen", hist, voice, fg, tone, btns, hot)
         elif state == "warn":
@@ -395,6 +436,29 @@ class Renderer:
         r = 3.6 * S
         self._aa(layer, lambda d, ss: d.ellipse([(x - r) * ss, (y - r) * ss, (x + r) * ss, (y + r) * ss], fill=255),
                  rgb)
+
+    def _eyes(self, img, cx, cy, open_k, rgb, alpha):
+        """Two soft upright ovals, drawn straight onto the frame (the shape never covers them).
+        open_k 0..1 grows them a little as the capsule opens; blink and gaze come from the
+        renderer's own fields, set by the Pill each frame."""
+        S = self.S
+        ew = (3.0 + 0.4 * open_k) * S
+        eh = (6.0 + 1.0 * open_k) * S * (1 - 0.86 * min(1.0, max(0.0, self.blink)))
+        half = (4.6 + 0.6 * open_k) * S  # from the middle to each eye
+        gx, gy = self.gaze[0] * S, self.gaze[1] * S
+        pad = int(4 * S)
+        ox, oy = int(cx - half - ew - pad), int(cy - eh - pad)
+        size = (int(2 * (half + ew + pad)) + 2, int(2 * (eh + pad)) + 2)
+        layer = Image.new("RGBA", size, (0, 0, 0, 0))
+
+        def draw(d, ss):
+            for side in (-1, 1):
+                x, y = cx - ox + side * half + gx, cy - oy + gy
+                d.rounded_rectangle([(x - ew / 2) * ss, (y - eh / 2) * ss, (x + ew / 2) * ss, (y + eh / 2) * ss],
+                                    radius=min(ew, eh) / 2 * ss, fill=255)
+
+        self._aa(layer, draw, rgb, 0.94 * alpha)
+        img.alpha_composite(layer, dest=(max(0, ox), max(0, oy)))
 
     def _circle(self, layer, rect, rgb, a):
         x0, y0, x1, y1 = rect
@@ -776,10 +840,18 @@ class Pill:
     BACKDROP_S = 0.10  # glass refreshes what is behind it at most this often while animating
     IDLE_S = 1.0  # and this often while idle
 
-    def __init__(self, root, camera=None, scale=1.0, fps=40, glass_on=True, hint=HINT):
+    def __init__(self, root, camera=None, scale=1.0, fps=40, glass_on=True, hint=HINT, size=1.0, opacity=1.0,
+                 tone_mode="system", eyes=True):
         self.root, self.camera = root, camera
         self.hint = hint
         self.want_glass = glass_on
+        self.size_k = min(1.5, max(0.5, float(size)))
+        self.opacity = min(1.0, max(0.1, float(opacity)))
+        self.tone_mode = tone_mode if tone_mode in ("system", "backdrop") else "system"
+        self.eyes = bool(eyes)
+        self.show_mode = "always"  # "always", "dictating" or "never": see set_show
+        self.blink_t0, self.blink_next = -1.0, 0.0
+        self.gaze, self.gaze_target = (0.0, 0.0), (0.0, 0.0)
         self.motion = animations_on()
         self.dt_ms = int(1000 / fps)
         now = time.perf_counter()
@@ -796,9 +868,13 @@ class Pill:
         self.source_fn = None  # optional: () -> "voice" or "lips", for the mode icon
         self.on_action = None  # optional: (name, data) for clicks
         self.recent_fn = None  # optional: () -> [(text, unix time)], newest first
+        self.ask_fn = None  # optional: (question, callback(result)) for the box's Ask tab
         self.locked = False  # a hands-free take: cancel and stop stay on show
         self.hover, self.hot, self.left_at = False, None, None
         self.tone, self.tone_target = 1.0, 1.0
+        self._follow_theme()
+        self.tone = self.tone_target
+        self.blink_next = now + 3.0
         self.frosted, self.bd_at, self.bd_sum = None, 0.0, None
         self.split = Tween(0.0)  # the notepad bubble: 0 inside the capsule .. 1 parted
         self.notepad = None  # made the first time it opens
@@ -846,6 +922,28 @@ class Pill:
         self._hide_job = None
         self._set("hover" if self.hover or self.notes_open else "idle", "")
 
+    def set_show(self, mode):
+        """"always", "dictating" (only while a take runs and its result shows) or "never"."""
+        mode = mode if mode in ("always", "dictating", "never") else "always"
+        if mode == self.show_mode:
+            return
+        self.show_mode = mode
+        if self.hidden():
+            self.hover, self.hot, self.left_at = False, None, None
+            if self.state == "hover" and not self.notes_open:
+                self.state = "idle"
+        self._fade(time.perf_counter())
+        self._kick()
+
+    def hidden(self, state=None):
+        state = state or self.state
+        if self.show_mode == "never":
+            return True
+        return self.show_mode == "dictating" and state in ("idle", "hover") and not self.notes_open
+
+    def _fade(self, now):
+        self.alpha.to(0.0 if self.hidden() else 1.0, 0.25 if self.motion else 0.0, now)
+
     # -- the notepad ---------------------------------------------------------------------------
     @property
     def notes_open(self):
@@ -866,21 +964,34 @@ class Pill:
         if self.notes_open:
             self.notepad.hide()
             return
-        if self.notepad is None or abs(self.notepad.S - self.S) > 0.01:
+        light = self.tone_target > 0.5
+        if (self.notepad is None or abs(self.notepad.S - self.S) > 0.01
+                or getattr(self.notepad, "light", light) != light):
             from .notepad import Notepad
             if self.notepad is not None:
                 self.notepad.win.destroy()
-            self.notepad = Notepad(self.root, self.S, self.recent_fn, on_close=self._notes_closed)
+            self.notepad = Notepad(self.root, self.S, self.recent_fn, on_close=self._notes_closed, light=light,
+                                   ask_fn=self.ask_fn)
         w, h = self.r.size("hover")
         (bx0, by0, bx1, by1), _ = self.r.bubble(w, h, 1.0)
         cap_top = self.r.box(w, h)[1]
         area = self.monitor[0] if self.monitor else None
         self.notepad.show(self.x + bx1 + 4 * self.S, self.y + cap_top - 10 * self.S, area)
+        self._fade(time.perf_counter())  # a hidden capsule shows beside its open box
         self._kick()
+
+    def open_ask(self):
+        """Open the box on its Ask tab with the question ready to type (the ask shortcut)."""
+        if not self.notes_open:
+            self._toggle_notes()
+        if self.notepad is not None:
+            self.notepad.show_view("ask")
+            self.notepad.focus()
 
     def _notes_closed(self):
         if self.state == "hover" and not self.hover:
             self._set("idle", "")
+        self._fade(time.perf_counter())
         self._kick()
 
     def close(self):
@@ -900,8 +1011,9 @@ class Pill:
             self.grabber.close()
             self.grabber = None
         self.scale = self.S = scale
-        self.r = Renderer(scale)
+        self.r = Renderer(scale * self.size_k)  # the capsule only: the notepad keeps the display scale
         self.r.hint = self.hint
+        self.r.opacity, self.r.eyes = self.opacity, self.eyes
         self.h = self.r.H
         self.win = LayeredWindow(self.x, self.y, self.r.W, self.r.H)
         hwnd = getattr(self.win, "hwnd", None)
@@ -961,17 +1073,67 @@ class Pill:
         mask = np.zeros(self.frosted.shape[:2], np.float32)
         x0, y0, x1, y1 = (int(v) for v in self.r.box(*self.r.size("listen")))
         mask[max(0, y0):y1, max(0, x0):x1] = 1
-        lum = glass.luminance(self.frosted, mask)
-        # Hysteresis: switch to dark glass below 0.42, back to light above 0.56.
-        if self.tone_target > 0.5 and lum < 0.42:
-            self.tone_target = 0.0
-        elif self.tone_target < 0.5 and lum > 0.56:
-            self.tone_target = 1.0
+        if self.tone_mode == "backdrop":
+            lum = glass.luminance(self.frosted, mask)
+            # Hysteresis: switch to dark glass below 0.42, back to light above 0.56.
+            if self.tone_target > 0.5 and lum < 0.42:
+                self.tone_target = 0.0
+            elif self.tone_target < 0.5 and lum > 0.56:
+                self.tone_target = 1.0
         return True
+
+    def _follow_theme(self):
+        """Light or dark from Windows' own setting. Returns True if it changed."""
+        if self.tone_mode != "system":
+            return False
+        light = windows_light()
+        target = 1.0 if light is None else float(light)
+        if target == self.tone_target:
+            return False
+        self.tone_target = target
+        return True
+
+    # -- the eyes -------------------------------------------------------------------------------
+    BLINK_S = 0.16
+
+    def _blink_value(self, now):
+        p = (now - self.blink_t0) / self.BLINK_S
+        return 1 - abs(2 * p - 1) if 0.0 <= p <= 1.0 else 0.0
+
+    def _maybe_blink(self, now):
+        """A blink every 3 to 7 s while idle or open; now and then two in a row."""
+        if not (self.eyes and self.motion and self.state in ("idle", "hover")) or self.hidden():
+            return False
+        if now < self.blink_next:
+            return False
+        import random
+        self.blink_t0 = now
+        self.blink_next = now + (0.34 if random.random() < 0.15 else random.uniform(3.0, 7.0))
+        return True
+
+    def _look_at(self, cx, cy):
+        """Where the eyes look: toward the pointer, a pixel or so, in 0.25 px steps."""
+        if not (self.eyes and self.motion and self.state in ("idle", "hover")) or self.hidden():
+            target = (0.0, 0.0)
+        elif self.notes_open:
+            target = (1.25, -0.25)  # watching its box
+        else:
+            mx = self.x + self.r.W / 2
+            my = self.y + (self.r.box(*self.r.size("idle"))[1] + self.r.box(*self.r.size("idle"))[3]) / 2
+            dx, dy = cx - mx, cy - my
+            gx = max(-1.0, min(1.0, dx / 260.0)) * 1.3
+            gy = max(-1.0, min(1.0, dy / 160.0)) * 0.9
+            target = (round(gx * 4) / 4, round(gy * 4) / 4)
+        if target != self.gaze_target:
+            self.gaze_target = target
+            return True
+        return False
 
     # -- the pointer ------------------------------------------------------------------------------
     def _hit(self, x, y):
         """Local point -> ("capsule" | None, button name or None)."""
+        if self.hidden():
+            return None, None  # nothing on screen to point at
         now = time.perf_counter()
         w, h = self.tw.value(now), self.th.value(now)
         S = self.S
@@ -994,6 +1156,8 @@ class Pill:
 
     def _pointer(self):
         cx, cy = cursor()
+        if self._look_at(cx, cy):
+            self._kick()
         lx, ly = cx - self.x, cy - self.y
         where, hot = self._hit(lx, ly)
         now = time.perf_counter()
@@ -1045,7 +1209,8 @@ class Pill:
             self._toggle_notes()
             return
         if name is None and self.state == "hover":
-            name = "start"  # the whole open capsule starts a take
+            self._toggle_notes()  # the open capsule opens the text box; its record button starts a take
+            return
         if name in ("start", "stop", "cancel"):
             self._act(name)
 
@@ -1081,6 +1246,7 @@ class Pill:
             self.t_done = now
         if state == "think" and prev != "think":
             self.t_think = now
+        self._fade(now)
         # The notepad bubble splits off the open capsule, and melts back in when it closes.
         want = 1.0 if state == "hover" else 0.0
         if want != self.split.b:
@@ -1123,6 +1289,12 @@ class Pill:
                 self.voice += ((1.0 if self.voice_on else 0.0) - self.voice) * (1 - math.exp(-dt * 12))
         self._backdrop(now)
         self.tone = glass.ease_tone(self.tone, self.tone_target, dt) if self.motion else self.tone_target
+        gx, gy = self.gaze
+        tx, ty = self.gaze_target
+        k = 1 - math.exp(-dt * 12)
+        self.gaze = (gx + (tx - gx) * k, gy + (ty - gy) * k)
+        self.r.gaze = self.gaze
+        self.r.blink = self._blink_value(now)
         t = now if self.motion else 0.0
         done_p = min(1.0, (now - self.t_done) / 0.28) if self.motion else 1.0
         voice = self.voice if self.motion else round(self.voice)
@@ -1133,10 +1305,12 @@ class Pill:
         img = self.r.render(self.state, self.tw.value(now), self.th.value(now), self.alpha.value(now),
                             self.content.value(now), t, self.level, word, done_p, self.live,
                             hist=self.hist, voice=voice, frosted=self.frosted if self.glass else None,
-                            tone=self.tone if self.glass else 1.0, controls=self._controls(), hot=self.hot,
+                            tone=self.tone, controls=self._controls(), hot=self.hot,
                             split=self.split.value(now), notes_open=self.notes_open)
         self.win.update(img)
-        settled = all(x.done(now) for x in (self.tw, self.th, self.content, self.split))
+        settled = all(x.done(now) for x in (self.tw, self.th, self.content, self.split, self.alpha))
+        settled = settled and now - self.blink_t0 > self.BLINK_S
+        settled = settled and abs(self.gaze[0] - self.gaze_target[0]) + abs(self.gaze[1] - self.gaze_target[1]) < 0.03
         toned = abs(self.tone - self.tone_target) < 0.01
         still = self.state in ("idle", "hover") or (not self.motion and self.state != "listen")
         if not (settled and still and toned):
@@ -1145,9 +1319,12 @@ class Pill:
     def _idle_tick(self):
         """While nothing animates: follow the screen you work on and keep the glass current."""
         try:
+            now = time.perf_counter()
+            if self._follow_theme():
+                self._kick()
             if self._job is None and self.state in ("idle", "hover"):
                 moved = self.state == "idle" and not self.notes_open and self._place()
-                if moved or self._backdrop(time.perf_counter(), force=True):
+                if moved or self._backdrop(now, force=True) or self._maybe_blink(now):
                     self._kick()
         finally:
             self.root.after(int(self.IDLE_S * 1000), self._idle_tick)

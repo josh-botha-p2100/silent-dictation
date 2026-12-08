@@ -158,6 +158,13 @@ class Hub:
         self.c_text.pack(side="left")
         self.c_btn = Button(c_row, "Connect Claude", self.claude_button, s, primary=False, width=150)
         self.c_btn.pack(side="right")
+        # The capsule on screen: always, only while dictating, or never. Applies within 2 s.
+        p_row = tk.Frame(c, bg=CARD)
+        p_row.pack(fill="x", pady=(int(12 * s), 0))
+        self.p_text = tk.Label(p_row, bg=CARD, fg=INK, font=(FONT, 10), anchor="w", justify="left")
+        self.p_text.pack(side="left")
+        self.p_btn = Button(p_row, "Change", self.cycle_pill, s, primary=False, width=180)
+        self.p_btn.pack(side="right")
 
         # Training recordings
         c = self.card("1. Record sentences")
@@ -315,6 +322,26 @@ class Hub:
             self.pending = ("on", time.time())
         self._update()
 
+    PILL_MODES = ("always", "dictating", "never")
+    PILL_WORDS = {"always": "Always on screen", "dictating": "Only while dictating", "never": "Hidden"}
+
+    def cycle_pill(self):
+        """Always -> only while dictating -> hidden -> always. Running dictation picks it up."""
+        path = os.path.join(ROOT, "config.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                conf = json.load(f)
+        except (OSError, ValueError):
+            conf = {}
+        now = conf.get("show_pill", self.cfg.get("show_pill", "always"))
+        i = self.PILL_MODES.index(now) if now in self.PILL_MODES else 0
+        conf["show_pill"] = self.PILL_MODES[(i + 1) % len(self.PILL_MODES)]
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(conf, f, indent=2)
+        os.replace(tmp, path)
+        self._update()
+
     def restart_dictation(self):
         """After teaching, reload dictation so it uses the new model."""
         runstate.request_stop("dictate")
@@ -344,6 +371,10 @@ class Hub:
 
     def _update(self):
         self.cfg = load()
+        mode = self.cfg.get("show_pill", "always")
+        self.p_text.config(text="Pill: " + self.PILL_WORDS.get(mode, self.PILL_WORDS["always"]))
+        nxt = self.PILL_MODES[(self.PILL_MODES.index(mode) + 1) % 3] if mode in self.PILL_MODES else "dictating"
+        self.p_btn.set({"always": "Show always", "dictating": "Only while dictating", "never": "Hide"}[nxt])
         # Dictation
         on = runstate.running("dictate")
         ready = bool(on and (runstate.read_json("dictate") or {}).get("pid") == on)

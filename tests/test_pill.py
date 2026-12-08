@@ -166,12 +166,18 @@ class PointerTests(PillTests):
         self.assertEqual(self.p.state, "idle")
         self.assertFalse(self.p.win.click)
 
-    def test_clicking_the_open_capsule_starts_a_take(self):
+    def test_clicking_the_open_capsule_opens_the_text_box_and_record_starts_a_take(self):
         self.point_at()
         self.p._pointer()
         self.settle()
         x0, y0, x1, y1 = self.p.r.box(*self.p.r.size("hover"))
-        self.p._click((x0 + x1) / 2, (y0 + y1) / 2)
+        with patch.object(self.p, "_toggle_notes") as toggle:
+            self.p._click(x0 + 20, (y0 + y1) / 2)  # on the eyes and hint
+        toggle.assert_called_once()
+        self.assertEqual(self.acts, [])
+        bx0, by0, bx1, by1 = self.p.r.buttons("hover", *self.p.r.size("hover"))["start"]
+        self.assertGreater(bx0, (x0 + x1) / 2)  # the record button is at the right end
+        self.p._click((bx0 + bx1) / 2, (by0 + by1) / 2)
         self.assertEqual(self.acts, [("start", None)])
 
     def test_hands_free_take_shows_cancel_and_stop(self):
@@ -196,8 +202,8 @@ class PointerTests(PillTests):
         shown = []
 
         class FakeNotepad:
-            def __init__(self, root, scale, recent_fn=None, on_close=None):
-                self.S, self.visible, self.on_close = scale, False, on_close
+            def __init__(self, root, scale, recent_fn=None, on_close=None, light=True, **kw):
+                self.S, self.visible, self.on_close, self.light = scale, False, on_close, light
                 self.recent = recent_fn
 
             def show(self, right, bottom, area=None):
@@ -252,3 +258,92 @@ class PointerTests(PillTests):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CharacterTests(PillTests):
+    """8 Dec: the capsule follows Windows light/dark, can shrink and thin out, and has eyes."""
+
+    def test_follows_windows_dark_mode_and_switches_live(self):
+        with patch.object(pill, "windows_light", return_value=False):
+            p = pill.Pill(FakeRoot(), None, 1.0)
+        self.assertEqual((p.tone, p.tone_target), (0.0, 0.0))
+        with patch.object(pill, "windows_light", return_value=True):
+            self.assertTrue(p._follow_theme())
+        self.assertEqual(p.tone_target, 1.0)
+        img_dark = Renderer(1.0).render("idle", *SIZES["idle"], 1.0, 0.0, 0.0, tone=0.0)
+        img_light = Renderer(1.0).render("idle", *SIZES["idle"], 1.0, 0.0, 0.0, tone=1.0)
+        self.assertNotEqual(img_dark.tobytes(), img_light.tobytes())
+
+    def test_backdrop_mode_ignores_the_windows_setting(self):
+        with patch.object(pill, "windows_light", return_value=False):
+            p = pill.Pill(FakeRoot(), None, 1.0, tone_mode="backdrop")
+            self.assertFalse(p._follow_theme())
+        self.assertEqual(p.tone_target, 1.0)
+
+    def test_size_and_opacity(self):
+        with patch.object(pill, "windows_light", return_value=False):
+            small = pill.Pill(FakeRoot(), None, 1.0, size=0.88, opacity=0.6)
+        # the capsule is 0.88 of the display scale (which follows the real monitor); the notepad keeps it
+        self.assertAlmostEqual(small.r.S, small.S * 0.88)
+        r = Renderer(1.0)
+        solid = r.render("idle", *SIZES["idle"], 1.0, 0.0, 0.0, tone=0.0).getchannel("A").getextrema()[1]
+        r.opacity = 0.6
+        thin = r.render("idle", *SIZES["idle"], 1.0, 0.0, 0.0, tone=0.0).getchannel("A").getextrema()[1]
+        self.assertLess(thin, solid)
+
+    def test_eyes_draw_blink_and_look(self):
+        r = Renderer(1.25)
+        args = ("idle", *SIZES["idle"], 1.0, 0.0, 0.0)
+        r.eyes = False
+        plain = r.render(*args, tone=0.0).tobytes()
+        r.eyes = True
+        open_ = r.render(*args, tone=0.0).tobytes()
+        self.assertNotEqual(plain, open_)
+        r.blink = 1.0
+        shut = r.render(*args, tone=0.0).tobytes()
+        self.assertNotEqual(open_, shut)
+        r.blink, r.gaze = 0.0, (1.3, 0.0)
+        looking = r.render(*args, tone=0.0).tobytes()
+        self.assertNotEqual(open_, looking)
+        r.render("hover", *r.size("hover"), 1.0, 1.0, 0.0, tone=0.0)  # draws with the hint and record
+
+    def test_blinks_only_while_idle_and_then_rests(self):
+        self.p.blink_next = self.now[0]
+        self.assertTrue(self.p._maybe_blink(self.now[0]))
+        self.assertGreater(self.p.blink_next, self.now[0] + 0.3)
+        self.p.show("starting")
+        self.p.blink_next = self.now[0]
+        self.assertFalse(self.p._maybe_blink(self.now[0]))
+
+    def test_eyes_follow_the_pointer_in_small_steps(self):
+        cx = self.p.x + self.p.r.W / 2
+        self.assertTrue(self.p._look_at(cx + 1000, self.p.y - 1000))
+        self.assertEqual(self.p.gaze_target, (1.25, -1.0))
+        self.assertFalse(self.p._look_at(cx + 2000, self.p.y - 2000))  # already looking that way: no redraw
+
+    def test_hidden_until_dictating_then_gone_again(self):
+        self.p.set_show("dictating")
+        self.assertTrue(self.p.hidden())
+        self.run_for(0.4)
+        self.assertEqual(self.p.alpha.value(self.now[0]), 0.0)
+        self.assertEqual(self.p._hit(*[v / 2 for v in (self.p.r.W, self.p.r.H)]), (None, None))
+        self.p.blink_next = self.now[0]
+        self.assertFalse(self.p._maybe_blink(self.now[0]))  # no redraws for an unseen pill
+        self.p.show("starting")
+        self.assertFalse(self.p.hidden())
+        self.run_for(0.4)
+        self.assertEqual(self.p.alpha.value(self.now[0]), 1.0)
+        self.p.show("pasted", "Done.", 1000)
+        self.p.hide()
+        self.run_for(0.4)
+        self.assertEqual(self.p.alpha.value(self.now[0]), 0.0)
+
+    def test_never_shows_even_while_dictating_and_always_comes_back(self):
+        self.p.set_show("never")
+        self.p.show("starting")
+        self.assertTrue(self.p.hidden())
+        self.p.set_show("always")
+        self.run_for(0.4)
+        self.assertEqual(self.p.alpha.value(self.now[0]), 1.0)
+        self.p.set_show("bogus")
+        self.assertEqual(self.p.show_mode, "always")
